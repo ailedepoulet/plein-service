@@ -439,6 +439,24 @@ async function stationsIn(bb){
 async function pool(items,n,fn){let i=0;const res=new Array(items.length);
   await Promise.all(Array.from({length:Math.min(n,items.length)},async()=>{while(i<items.length){const j=i++;res[j]=await fn(items[j],j)}}));return res}
 
+// ---------- Nom de la station : nom de l'aire ou adresse, commune en dessous ----------
+const SMALL=new Set(["de","du","des","la","le","les","et","sur","sous","en","au","aux","à","service","services","repos"]);
+function nice(s){
+  let i=0;
+  return title(s).replace(/\s+/g," ").trim().replace(/[^\s-]+/g,w=>{if(!i++)return w;const l=w.toLowerCase();
+    if(SMALL.has(l))return l;if(/^[dl]['’]/i.test(w))return w[0].toLowerCase()+w.slice(1);return w});
+}
+const REFRX=/\b(?:aut(?:oroute)?\.?\s*)?(?:r\s?)?([an])\s?(\d{1,3})\b/i;
+function roadRef(a){const m=String(a||"").match(REFRX);return m?m[1].toUpperCase()+m[2]:""}
+function stName(a,hw){
+  let s=String(a||"").trim();if(!s)return "";
+  const i=s.search(/\baires?\b/i);
+  if(i>=0||hw){if(i>=0)s=s.slice(i);
+    s=s.replace(new RegExp(REFRX.source,"gi")," ").replace(/\baut(?:oroute)?\b\.?/gi," ").replace(/\s*[-–,/]\s*$/,"").replace(/^\s*[-–,/]\s*/,"")}
+  s=s.replace(/\s+/g," ").trim();
+  return s?nice(s).replace(/\b(Rn|Rd|Cd|N|D)\s?(\d+)/g,(m,a,b)=>a.toUpperCase()+" "+b):"";
+}
+
 // ---------- Mise en forme d'une station réelle ----------
 const SVCMAP={R:/restauration|bar/i,B:/boutique/i,T:/toilettes/i,D:/douches/i,W:/wifi/i,E:/bornes? électriques?/i};
 function toStation(r,proj){
@@ -448,7 +466,8 @@ function toStation(r,proj){
   const h24=String(r.horaires_automate_24_24||"").toLowerCase()==="oui"||s.some(x=>/automate.*24/i.test(x));
   let codes="";for(const k in SVCMAP)if(s.some(x=>SVCMAP[k].test(x)))codes+=k;
   if(h24)codes+="H";
-  return {demo:false,id:"s"+r.id,raw:r,name:title(r.ville)||"Station",addr:title(r.adresse),cp:r.cp||"",hw:r.pop==="A",p,maj,
+  const hw=r.pop==="A",town=nice(r.ville),addr=title(r.adresse);
+  return {demo:false,id:"s"+r.id,raw:r,name:stName(r.adresse,hw)||town||"Station",town,ref:hw?roadRef(r.adresse):"",addr,cp:r.cp||"",hw,p,maj,
     rupt:f=>rupt.includes(RUPT[f].toLowerCase()),svcList:s,svc:codes,h24,d:proj.k,off:proj.d,side:proj.s};
 }
 
@@ -478,7 +497,7 @@ const distF=d=>d<1?Math.max(10,Math.round(d*100)*10)+" m":fr1(d).replace(",0",""
 
 // ---------- Recherche du trajet ----------
 let R=null,ROUTES=[],sel=0,found=[],state="idle",prog=[0,0],errMsg="",runId=0,needFit=true,VIEW={shown:[],best:null};
-function refreshFound(){if(!R||!R.cache){found=[];return}const m=maxD();found=[...R.cache.all.filter(s=>s.off<=m),...(R.aires||[])].sort((x,y)=>x.d-y.d)}
+function refreshFound(){if(!R||!R.cache){found=[];return}attachAires(R);const m=maxD();found=[...R.cache.all.filter(s=>s.off<=m),...(R.aires||[])].sort((x,y)=>x.d-y.d)}
 async function go(){
   const my=++runId;save();
   if(!hasPos(st.from)||!hasPos(st.to)){R=null;ROUTES=[];found=[];state="wait";render();return}
@@ -501,27 +520,43 @@ async function load(my){
   if(my!==runId)return;
   Rt.cache={margin:need,all:clean([...seen.values()])};
   refreshFound();state="done";render();
-  if(!Rt.airesP){foodLoading=true;render();Rt.airesP=airesOf(Rt).then(a=>{Rt.aires=a}).catch(()=>{Rt.aires=[]}).finally(()=>{foodLoading=false;if(R===Rt&&state==="done")render()})}
+  if(!Rt.airesP){foodLoading=true;render();Rt.airesP=airesOf(Rt).then(a=>{Rt.airesAll=a}).catch(()=>{Rt.airesAll=null;Rt.foodErr=true;Rt.aires=[]}).finally(()=>{foodLoading=false;if(R===Rt&&state==="done"){render();refreshSheet()}})}
 }
 // ---------- Aires et restaurants (OpenStreetMap via Overpass) ----------
-const OVP="https://overpass-api.de/api/interpreter";
+const OVP="https://overpass.openstreetmap.fr/api/interpreter";
 const FOODT={restaurant:"Restaurant",fast_food:"Restauration rapide",cafe:"Café",food_court:"Espace restauration"};
 let foodLoading=false;
-const ovq=b=>`[out:json][timeout:25];(way["highway"="services"](${b});relation["highway"="services"](${b}););out center tags;map_to_area->.a;nwr(area.a)["amenity"~"^(restaurant|fast_food|cafe|food_court)$"];out center tags;`;
+const OVA='["amenity"~"^(restaurant|fast_food|cafe|food_court)$"]';
+const ovq=b=>`[out:json][timeout:25];(node["highway"="services"](${b});way["highway"="services"](${b});relation["highway"="services"](${b}););out center tags;(way["highway"="services"](${b});relation["highway"="services"](${b}););map_to_area->.a;(node["highway"="services"](${b});way["highway"="services"](${b});relation["highway"="services"](${b}););nwr(around:300)${OVA}->.n;(nwr(area.a)${OVA};.n;);out center tags;`;
+async function ovpGet(b){
+  try{const d=await getJSON(OVP+"?data="+encodeURIComponent(ovq(b)),30000);if(d&&d.elements)return d}catch(e){}
+  for(const e of [0,1,2]){try{const d=await getJSON(SRV+"?"+new URLSearchParams({s:"aires",bbox:b,e}),40000);if(d&&d.elements)return d}catch(x){}}
+  return null;
+}
 async function airesOf(Rt){
-  const ch=chunks(Rt,0.8,60),svc=new Map(),food=new Map();
-  await pool(ch,2,async bb=>{const b=bb.join(",");let d=null;
-    try{d=await getJSON(OVP+"?data="+encodeURIComponent(ovq(b)),35000)}catch(e){try{d=await srv({s:"aires",bbox:b})}catch(e2){}}
+  const ch=chunks(Rt,0.8,60),svc=new Map(),food=new Map();let ok=0;
+  await pool(ch,2,async bb=>{const d=await ovpGet(bb.join(","));if(d)ok++;
     for(const el of (d&&d.elements)||[]){const t=el.tags||{},c=el.center||(el.lat!=null?{lat:el.lat,lon:el.lon}:null);if(!c)continue;const k=el.type+el.id;
       if(t.highway==="services")svc.set(k,{id:"a"+k,name:t.name||"Aire de service",ref:t.ref||"",lat:+c.lat,lon:+c.lon});
       else if(t.amenity&&(t.name||t.brand))food.set(k,{name:t.name||t.brand,type:FOODT[t.amenity]||"Restauration",lat:+c.lat,lon:+c.lon})}});
+  if(!ok)throw new Error("Overpass indisponible");
   const aires=[...svc.values()].map(a=>({...a,resto:[]}));
   const dist2=(a,b)=>Math.hypot((a.lon-b.lon)*Rt.kx,(a.lat-b.lat)*Rt.ky);
-  for(const f of food.values()){let best=null,bd=1.5;for(const a of aires){const d=dist2(a,f);if(d<bd){bd=d;best=a}}if(best)best.resto.push([f.name,f.type])}
-  let list=aires.filter(a=>a.resto.length).map(a=>{const pj=project(Rt,a.lat,a.lon);return {...a,d:pj.k,off:pj.d,side:pj.s}}).filter(a=>a.off<=0.8);
+  for(const f of food.values()){let best=null,bd=1.5;for(const a of aires){const d=dist2(a,f);if(d<bd){bd=d;best=a}}
+    if(best&&!best.resto.some(r=>r[0]===f.name))best.resto.push([f.name,f.type])}
+  return aires.map(a=>{const pj=project(Rt,a.lat,a.lon);return {...a,d:pj.k,off:pj.d,side:pj.s}}).filter(a=>a.off<=0.8);
+}
+// Rattache chaque station à l'aire OpenStreetMap la plus proche : nom exact de l'aire et ses restaurants.
+function attachAires(Rt){
+  const all=Rt.airesAll;if(!all||!Rt.cache)return;
+  const dist2=(a,b)=>Math.hypot((a.lon-b.lon)*Rt.kx,(a.lat-b.lat)*Rt.ky),used=new Set();
+  for(const s of Rt.cache.all){if(!s.raw||!s.raw.geom)continue;const g={lat:+s.raw.geom.lat,lon:+s.raw.geom.lon},lim=s.hw?0.6:0.3;
+    let best=null,bd=lim;for(const a of all){const d=dist2(a,g);if(d<bd){bd=d;best=a}}
+    if(best){used.add(best.id);if(!s.aire){s.aire=best;if(/^aire/i.test(best.name))s.name=best.name;if(!s.ref&&best.ref)s.ref=best.ref.replace(/\s+/g,"")}}}
+  let list=all.filter(a=>a.resto.length&&!used.has(a.id));
   const right=list.filter(a=>a.side<=0);
   list=list.filter(a=>!(a.side>0&&right.some(o=>Math.abs(o.d-a.d)<2)));
-  return list.map(a=>({...a,isAire:true,demo:false,svc:"R",p:{},maj:{},hw:false}));
+  Rt.aires=list.map(a=>({...a,isAire:true,demo:false,svc:"R",p:{},maj:{},hw:false}));
 }
 function reload(){if(!ROUTES.length){go();return}const my=++runId;load(my).catch(e=>{if(my!==runId)return;state="error";errMsg=e&&e.message||"";render()})}
 function pickRoute(i){if(i===sel||!ROUTES[i])return;sel=i;reload()}
@@ -667,9 +702,10 @@ function render(){
       :a.p[st.fuel]!=null&&a.rupt(st.fuel)?`<span class="u">${esc(fl)} en rupture</span>`:`<span class="u">Pas de ${esc(fl)}</span>`;
     const pics=[...(Object.keys(a.p).length?["C"]:[]),...a.svc.split("")];
     html+=`<button type="button" class="aire ${best&&a.id===best.id?"top1":""}" data-id="${a.id}">
-      <div><h3>${esc(a.name)}${a.hw?'<span class="tag a">Autoroute</span>':""}</h3><div class="meta">${esc(a.addr)} · km ${kmF(a.d)} · à ${distF(a.off)}${nt?` · <span class="note">★ ${fr1(nt.v)} (${nt.n})</span>`:""}</div></div>
+      <div><h3>${esc(a.name)}${a.hw?'<span class="tag a">Autoroute</span>':""}</h3><div class="meta">${esc(a.town||a.addr)}${a.ref?" · "+esc(a.ref):""} · km ${kmF(a.d)} · à ${distF(a.off)}${nt?` · <span class="note">★ ${fr1(nt.v)} (${nt.n})</span>`:""}</div></div>
       <div class="price ${lvl}${old?" old":""}">${pr}</div>
       ${!elec()&&a.v!=null?`<div class="when${old?" old":""}">${old?"Prix ancien · ":"Prix du "}${esc(when(a.maj[st.fuel]))}</div>`:""}
+      ${a.aire&&a.aire.resto.length?`<div class="rl">🍴 ${a.aire.resto.slice(0,4).map(r=>esc(r[0])).join(" · ")}${a.aire.resto.length>4?" …":""}</div>`:""}
       <div class="pics">${pics.map(k=>`<span class="pic" role="img" aria-label="${LBL[k]}" title="${LBL[k]}">${ic(k)}</span>`).join("")}</div>
     </button>`;
   }
@@ -685,7 +721,7 @@ function stars(key,label){const m=mine[key]||0;
 function initials(n){const w=n.replace(/^(Le|La|Les|L'|Café|Aire)\s*/i,"").split(/[\s'&-]+/).filter(x=>x.length>2);return (w[0]?.[0]||n[0])+(w[1]?.[0]||"")}
 function hash(s){let h=0;for(const ch of s)h=(h*31+ch.charCodeAt(0))|0;return Math.abs(h)}
 function restoTiles(a){
-  if(!a.resto.length)return "<p class='meta'>Aucun restaurant sur cette aire.</p>";
+  if(!a.resto.length)return "<p class='meta'>Restaurants non renseignés pour cette aire.</p>";
   let out="";
   a.resto.forEach((r,i)=>{const k=a.id+"_r"+i,s=stat(k),col=PAL[hash(r[0])%PAL.length],open=openR===k;
     out+=`<button type="button" class="logo" data-r="${k}" aria-expanded="${open}">
@@ -716,14 +752,15 @@ function sheetReal(a){
   const rows=ALLF.filter(f=>a.p[f[0]]!=null).map(f=>{const o=!fresh(a,f[0]),r=a.rupt(f[0]);
     return `<tr><td>${f[1]}</td><td class="n${o?" old":""}">${r?"En rupture":`${eur(a.p[f[0]])}/L`}<small>${o?"Prix de plus de 48 h · ":""}${esc(when(a.maj[f[0]]))}</small></td></tr>`}).join("");
   const nt=stat(a.id+"_st");
-  return `<h2 id="shTitle">${esc(a.name)}</h2><div class="meta">${esc(a.addr)}, ${esc(a.cp)} ${esc(a.name)} · ${a.hw?"sur autoroute":"sur route"} · km ${kmF(a.d)} du trajet, à ${distF(a.off)}${nt?` · <span class="note">★ ${fr1(nt.v)} sur ${nt.n} avis</span>`:""}</div>
+  return `<h2 id="shTitle">${esc(a.name)}</h2><div class="meta">${esc(a.addr)}, ${esc(a.cp)} ${esc(a.town)} · ${a.hw?"sur autoroute"+(a.ref?" "+esc(a.ref):""):"sur route"} · km ${kmF(a.d)} du trajet, à ${distF(a.off)}${nt?` · <span class="note">★ ${fr1(nt.v)} sur ${nt.n} avis</span>`:""}</div>
   ${!elec()&&v!=null?`<div class="plein"><span>${esc(FUELS.find(f=>f[0]===st.fuel)[1])}</span><b>${eur(v)}/L</b></div>`:""}
   <h3>Prix</h3>${rows?`<table><tbody>${rows}<tr><td>Recharge</td><td class="n">${a.svc.includes("E")?"Bornes sur place<small>puissance et tarif non disponibles</small>":"—"}</td></tr></tbody></table>`:'<p class="meta">Aucun prix publié.</p>'}
+  ${a.hw||a.aire?`<h3>Restaurants</h3>${a.aire&&a.aire.resto.length?`<div class="logos">${restoTiles({id:a.id,resto:a.aire.resto})}</div>`:`<p class="meta">${foodLoading?"Recherche des restaurants…":R&&R.foodErr?"Restaurants indisponibles pour le moment.":"Restaurants non renseignés pour cette aire."}</p>`}`:""}
   <h3>Horaires</h3>${hours(a)}
   <h3>Services</h3>${a.svcList.length?`<ul class="svcl">${a.svcList.map(s=>`<li>${esc(s)}</li>`).join("")}</ul>`:'<p class="meta">Aucun service déclaré.</p>'}
   <h3>Noter cette station</h3><div class="rate"><span class="pic">${ic("C")}</span><div>Votre avis<div class="avg">${nt?`★ ${fr1(nt.v)} · ${nt.n} avis`:"Pas encore notée"}</div></div>${stars(a.id+"_st","la station")}</div>
   <div class="btns"><button class="btn" id="report" type="button">Signaler une info erronée</button><button class="btn ghost" id="close" type="button">Fermer</button></div>
-  <p class="demo">Source : flux officiel prix-carburants. Enseigne pas encore disponible. Vos notes sont gardées sur cet appareil.</p>`;
+  <p class="demo">Source : flux officiel prix-carburants${a.aire?" ; aire et restaurants © contributeurs OpenStreetMap":""}. Enseigne pas encore disponible. Vos notes sont gardées sur cet appareil.</p>`;
 }
 function sheetDemo(a){
   const nt=aireNote(a);
