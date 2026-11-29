@@ -48,6 +48,10 @@ button,input,select{font:inherit;font-size:16px;color:inherit}
 .sugg button{display:block;width:100%;text-align:left;border:0;background:transparent;padding:10px 8px;border-radius:8px;cursor:pointer;min-height:44px;line-height:1.25}
 .sugg button:hover,.sugg button:focus-visible{background:var(--blue2)}
 .sugg small{display:block;color:var(--mute);font-size:13px}
+.sugg li.row{display:flex;align-items:stretch}
+.sugg li.row .it{flex:1;min-width:0}
+.sugg .hi{margin-right:6px;font-size:14px}
+.sugg button.del{flex:none;width:44px;text-align:center;font-size:22px;color:var(--mute);padding:0}
 .sugg .info{padding:10px 8px;color:var(--mute);font-size:14px}
 .swap{min-height:44px;width:44px;border-radius:50%;border:2px solid #fff;background:transparent;color:#fff;cursor:pointer;font-weight:700;font-size:18px}
 .cfg{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:6px}
@@ -308,7 +312,7 @@ try{const o=JSON.parse(localStorage.getItem("ps-route")||"{}");for(const k in st
 if(!FUELS.some(f=>f[0]===st.fuel))st.fuel="gazole";
 st.svc=(st.svc||[]).filter(s=>SVC.some(x=>x[0]===s));
 const okPlace=p=>p&&isFinite(p.lon)&&isFinite(p.lat)&&typeof p.label==="string";
-if(!okPlace(st.from))st.from=P0;if(!okPlace(st.to))st.to=P1;
+if(!okPlace(st.from))st.from=P0;if(!okPlace(st.to))st.to=null;
 const save=()=>{try{localStorage.setItem("ps-route",JSON.stringify(st))}catch(e){}};
 const eur=(v,d=3)=>v.toFixed(d).replace(".",",")+" €";
 const fr1=v=>v.toFixed(1).replace(".",",");
@@ -367,22 +371,41 @@ async function geocode(q){
   const d=await both("https://data.geopf.fr/geocodage/search?limit=5&autocomplete=1&q="+encodeURIComponent(q),{s:"geocode",q},x=>x&&Array.isArray(x.features));
   return feats(d);
 }
+// ---------- Historique des lieux (sur l'appareil, 8 derniers) ----------
+const HMAX=8;let hist=[];
+try{hist=JSON.parse(localStorage.getItem("ps-hist")||"[]").filter(okPlace).slice(0,HMAX)}catch(e){hist=[]}
+const saveHist=()=>{try{localStorage.setItem("ps-hist",JSON.stringify(hist))}catch(e){}};
+const norm=t=>String(t||"").normalize("NFD").replace(/[̀-ͯ]/g,"").toLowerCase().trim();
+function addHist(it){const k=norm(it.label);hist=[{label:it.label,sub:it.sub||"",lon:it.lon,lat:it.lat},...hist.filter(h=>norm(h.label)!==k)].slice(0,HMAX);saveHist()}
+function delHist(label){const k=norm(label);hist=hist.filter(h=>norm(h.label)!==k);saveHist()}
+const histFor=q=>{const n=norm(q);return hist.filter(h=>!n||norm(h.label+" "+h.sub).includes(n)).map(h=>({...h,h:true}))};
 function setupPlace(key,inp,box){
   let tm=null,seq=0,items=[];
   const close=()=>box.classList.remove("on");
-  const pick=i=>{const it=items[i];if(!it)return;st[key]={label:it.label,lon:it.lon,lat:it.lat};inp.value=it.label;close();save();go()};
-  inp.addEventListener("input",()=>{clearTimeout(tm);const q=inp.value.trim();
-    if(q.length<3){close();return}
-    tm=setTimeout(async()=>{const my=++seq;box.innerHTML='<li class="info">Recherche…</li>';box.classList.add("on");
-      try{items=await geocode(q)}catch(e){items=[];if(my===seq)box.innerHTML='<li class="info">Recherche d\'adresse indisponible pour le moment.</li>';return}
+  const row=(it,i)=>it.me?`<li><button type="button" class="it" data-i="${i}">◎ Ma position<small>Partir d'où je suis</small></button></li>`
+    :`<li class="${it.h?"row":""}"><button type="button" class="it" data-i="${i}">${it.h?'<span class="hi" aria-hidden="true">🕘</span>':""}${esc(it.label)}${it.sub?`<small>${esc(it.sub)}</small>`:""}</button>${it.h?`<button type="button" class="del" data-del="${i}" aria-label="Retirer ${esc(it.label)} de l'historique">×</button>`:""}</li>`;
+  const show=(list,info)=>{items=list;const h=list.map(row).join("")+(info?`<li class="info">${info}</li>`:"");
+    if(!h){close();return}box.innerHTML=h;box.classList.add("on")};
+  const base=q=>[...(key==="from"&&!q?[{me:true}]:[]),...histFor(q)];
+  const pick=i=>{const it=items[i];if(!it)return;close();
+    if(it.me){inp.blur();locate();return}
+    st[key]={label:it.label,lon:it.lon,lat:it.lat};inp.value=it.label;addHist(it);save();inp.blur();go()};
+  const refresh=()=>{clearTimeout(tm);const raw=inp.value.trim(),q=raw===lbl(st[key])?"":raw;
+    if(q.length<3){show(base(q));return}
+    const hs=histFor(q).slice(0,3);show(hs,"Recherche…");
+    tm=setTimeout(async()=>{const my=++seq;let res;
+      try{res=await geocode(q)}catch(e){if(my===seq)show(hs,"Recherche d'adresse indisponible pour le moment.");return}
       if(my!==seq)return;
-      box.innerHTML=items.length?items.map((it,i)=>`<li><button type="button" data-i="${i}">${esc(it.label)}${it.sub?`<small>${esc(it.sub)}</small>`:""}</button></li>`).join(""):'<li class="info">Aucun lieu trouvé.</li>';
-    },300)});
-  inp.addEventListener("keydown",e=>{if(e.key==="Enter"&&items.length){e.preventDefault();pick(0)}if(e.key==="Escape")close()});
-  inp.addEventListener("focus",()=>inp.select());
-  inp.addEventListener("blur",()=>setTimeout(()=>{close();if(inp.value.trim()!==lbl(st[key]))inp.value=lbl(st[key])},200));
+      const seen=new Set(hs.map(h=>norm(h.label)));res=res.filter(r=>!seen.has(norm(r.label)));
+      show([...hs,...res],hs.length||res.length?"":"Aucun lieu trouvé.")},300)};
+  inp.addEventListener("input",refresh);
+  inp.addEventListener("keydown",e=>{if(e.key==="Enter"&&items.length){e.preventDefault();pick(items[0].me&&items.length>1?1:0)}if(e.key==="Escape")close()});
+  inp.addEventListener("focus",()=>{inp.select();refresh()});
+  inp.addEventListener("blur",()=>setTimeout(()=>{if(document.activeElement===inp)return;close();if(inp.value.trim()!==lbl(st[key]))inp.value=lbl(st[key])},200));
   box.addEventListener("mousedown",e=>e.preventDefault());
-  box.addEventListener("click",e=>{const b=e.target.closest("button[data-i]");if(b)pick(+b.dataset.i)});
+  box.addEventListener("click",e=>{const d=e.target.closest("button[data-del]");
+    if(d){const it=items[+d.dataset.del];if(it)delHist(it.label);inp.focus();refresh();return}
+    const b=e.target.closest("button[data-i]");if(b)pick(+b.dataset.i)});
 }
 setupPlace("from",$("from"),$("sFrom"));setupPlace("to",$("to"),$("sTo"));
 
@@ -487,8 +510,8 @@ const DOPTS=[0.5,1,3,10],ONR=0.2;
 function defaults(){if(typeof st.onr!=="boolean")st.onr=true;if(!DOPTS.includes(st.dist))st.dist=0.5;if(st.view!=="map")st.view="list"}
 try{const o=JSON.parse(localStorage.getItem("ps-route")||"{}");if(typeof o.onr==="boolean")st.onr=o.onr;if(DOPTS.includes(o.dist))st.dist=o.dist;if(o.view==="map")st.view="map"}catch(e){}
 defaults();
-// À l'ouverture : plan, départ = ma position, arrivée vide, pas de filtres
-function initTrip(){st.view="map";st.svc=[];st.from={label:"Ma position",me:true,lon:NaN,lat:NaN};st.to=null}
+// À l'ouverture : départ = ma position ; l'arrivée, le carburant et la distance reviennent de la dernière visite
+function initTrip(reset){st.view="map";st.svc=[];st.from={label:"Ma position",me:true,lon:NaN,lat:NaN};if(reset||!okPlace(st.to))st.to=null}
 initTrip();
 const hasPos=p=>!!p&&isFinite(p.lon)&&isFinite(p.lat);
 const lbl=p=>p?p.label:"";
@@ -781,7 +804,9 @@ function sheetAire(a){
 }
 function cur(){const a=found.find(x=>x.id===openId);return a?{...a,v:val(a)}:null}
 function paint(){const a=cur();if(!a){closeSheet();return}$("shIn").innerHTML=a.isAire?sheetAire(a):a.demo?sheetDemo(a):sheetReal(a)}
-function openSheet(id){openId=id;openR=null;paint();$("sheet").classList.add("open");$("shIn").scrollTop=0;const c=$("close");if(c)c.focus()}
+function openSheet(id){openId=id;openR=null;paint();$("sheet").classList.add("open");
+  const t=$("shTitle");if(t){t.setAttribute("tabindex","-1");try{t.focus({preventScroll:true})}catch(e){}}
+  $("shIn").scrollTop=0;requestAnimationFrame(()=>{$("shIn").scrollTop=0})}
 function refreshSheet(){if(!openId)return;const sc=$("shIn").scrollTop;paint();$("shIn").scrollTop=sc}
 function closeSheet(){openId=null;openR=null;$("sheet").classList.remove("open")}
 let tt;function toast(m){const t=$("toast");t.textContent=m;t.classList.add("on");clearTimeout(tt);tt=setTimeout(()=>t.classList.remove("on"),2200)}
@@ -806,10 +831,10 @@ $("cfmNo").addEventListener("click",()=>$("cfm").classList.remove("open"));
 $("cfm").addEventListener("click",e=>{if(e.target.id==="cfm")$("cfm").classList.remove("open")});
 $("cfmYes").addEventListener("click",async()=>{
   $("cfm").classList.remove("open");closeSheet();
-  try{localStorage.removeItem("ps-route");localStorage.removeItem("ps-notes")}catch(e){}
+  try{localStorage.removeItem("ps-route");localStorage.removeItem("ps-notes");localStorage.removeItem("ps-hist")}catch(e){}
   mine={};localUsers();
   if(dbRef){try{await (writing=writing.then(()=>dbRef.delete()))}catch(e){}}
-  st=JSON.parse(DEF);defaults();initTrip();needFit=true;needCenter=true;ROUTES=[];R=null;state="wait";gpsMsg("");window.scrollTo(0,0);render();locate();toast("Réinitialisé");
+  st=JSON.parse(DEF);defaults();initTrip(true);hist=[];saveHist();needFit=true;needCenter=true;ROUTES=[];R=null;state="wait";gpsMsg("");window.scrollTo(0,0);render();locate();toast("Réinitialisé");
 });
 document.addEventListener("keydown",e=>{if(e.key==="Escape"){closeSheet();$("cfm").classList.remove("open");}});
 state="wait";render();locate();
